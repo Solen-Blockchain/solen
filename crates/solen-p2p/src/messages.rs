@@ -63,6 +63,24 @@ pub struct SyncBlock {
     /// Receipts from block execution, included so syncing nodes can index transactions.
     #[serde(default)]
     pub receipts: Vec<solen_execution::receipt::ExecutionReceipt>,
+    /// Portable finality certificate (validator-signed attestations) for this
+    /// block. Additive; older peers omit it and a receiver above its last
+    /// finalized checkpoint will reject the block rather than adopt it without
+    /// quorum.
+    #[serde(default)]
+    pub attestations: Vec<SyncAttestation>,
+}
+
+/// A validator's signed attestation carried inside a synced block.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncAttestation {
+    pub validator_id: ValidatorId,
+    pub block_height: u64,
+    pub block_hash: Hash,
+    /// 64-byte signature over the domain-separated `(chain_id, height, hash)`
+    /// payload. Empty signatures do not count toward the certificate.
+    #[serde(default)]
+    pub signature: Vec<u8>,
 }
 
 impl NetworkMessage {

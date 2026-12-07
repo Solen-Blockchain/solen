@@ -71,8 +71,10 @@ pub struct EngineConfig {
     /// closing the block-forgery / fake-chain-injection / eclipse vector where an
     /// unsolicited SyncBlocks could inject attacker-crafted blocks. Honest sync
     /// is unaffected (real blocks carry valid proposer signatures). Defaults to
-    /// false so it deploys dormant and is activated fleet-wide deliberately
-    /// (instantly reversible by restarting without the flag).
+    /// **true**: sync must be authenticated. The flag is kept for bounded
+    /// emergency tooling only; setting it false is not safe on a live network.
+    /// Independently of this flag, sync above the latest finalized checkpoint
+    /// also requires a valid 2/3 attestation certificate.
     pub authenticate_sync_blocks: bool,
     /// Activation height for the WASM determinism hardening (C-04 bounded linear
     /// memory + C-05 deterministic relaxed-SIMD). Below it the VM uses the legacy
@@ -105,7 +107,7 @@ impl Default for EngineConfig {
             prune: false,
             fork_choice_v2_height: u64::MAX,
             fee_fix_height: u64::MAX,
-            authenticate_sync_blocks: false,
+            authenticate_sync_blocks: true,
             determinism_fix_height: u64::MAX,
             pq_auth_height: u64::MAX,
             epoch_randomness_height: u64::MAX,
@@ -121,14 +123,26 @@ pub struct FinalizedBlock {
     pub attestations: Vec<Attestation>,
     /// Original operations, stored for sync replay.
     pub operations: Vec<UserOperation>,
+    /// True iff this block carries (or is anchored by) a 2/3 finality proof.
+    /// Sync-adopted blocks and force-finalized blocks without quorum are stored
+    /// with `false`, so a restart can distinguish a proven-final tip from one
+    /// that merely happened to be in the local chain. Persisted (additively) in
+    /// `SerializableBlock`.
+    pub finalized: bool,
 }
 
 /// A validator's attestation of a block.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Attestation {
     pub validator_id: ValidatorId,
     pub block_height: u64,
     pub block_hash: Hash,
+    /// Domain-separated signature over `(chain_id, height, block_hash)`.
+    /// Empty for locally-generated legacy attestations (or older persisted
+    /// records). A non-empty 64-byte signature is required for a block to count
+    /// as a portable finality certificate during sync.
+    #[serde(default)]
+    pub signature: Vec<u8>,
 }
 
 /// Result of producing a block.
@@ -281,6 +295,20 @@ pub struct ConsensusEngine {
     /// attestation replaces its earlier one, net one vote per validator). The
     /// source of truth for v2 quorum.
     v2_votes: Arc<RwLock<HashMap<u64, HashMap<ValidatorId, Hash>>>>,
+    /// Signature for each current vote (height -> validator -> signature over
+    /// the domain-separated attestation payload). Used to build a portable
+    /// finality certificate that is persisted with the block and can be
+    /// verified by a syncing peer. Missing signatures simply don't count toward
+    /// the portable certificate (the local in-process vote still does).
+    v2_vote_sigs: Arc<RwLock<HashMap<u64, HashMap<ValidatorId, Vec<u8>>>>>,
+    /// Signatures for legacy (v1) pending attestations, keyed by height and
+    /// validator. Parallel to `pending_attestations`; kept so finalization can
+    /// persist a verifiable 2/3 certificate.
+    pending_attestation_sigs: Arc<RwLock<HashMap<u64, HashMap<ValidatorId, Vec<u8>>>>>,
+    /// Last time we asked the node layer to fetch a missing v2 candidate, per
+    /// height. Throttles a Byzantine validator spamming votes for unknown
+    /// hashes into a SyncRequest storm.
+    v2_fetch_at: Arc<RwLock<HashMap<u64, std::time::Instant>>>,
     /// Queue of (height, hash) the node layer must broadcast as our (possibly
     /// changed) attestation, appended when our deterministic vote leader moves.
     v2_revotes: Arc<std::sync::Mutex<Vec<(u64, Hash)>>>,
@@ -334,35 +362,111 @@ impl ConsensusEngine {
         }
 
         let mut chain = Vec::new();
+        let mut restored_seed: Option<[u8; 32]> = None;
         if restored_height > 0 {
-            // Insert a placeholder finalized block so height() returns
-            // the correct value. We don't have the full block data, but
-            // we need the height to be correct for proposer rotation.
-            let placeholder = FinalizedBlock {
-                header: BlockHeader {
-                    height: restored_height,
-                    epoch: restored_epoch,
-                    parent_hash: [0u8; 32],
-                    state_root: store.state_root(),
-                    transactions_root: [0u8; 32],
-                    receipts_root: [0u8; 32],
-                    proposer: [0u8; 32],
-                    timestamp_ms: 0,
-                    proposer_signature: vec![],
-                },
-                result: BlockResult {
-                    state_root: store.state_root(),
-                    receipts: vec![],
-                    gas_used: 0,
-                },
-                attestations: vec![],
-                operations: vec![],
+            // Prefer the real persisted block at the restored height so the
+            // in-memory tip carries the genuine header (parent hash, proposer,
+            // timestamp, signature) and any persisted finality certificate.
+            // The old boot path always inserted a synthetic placeholder, which
+            // made `getBlock(tip)` return zeros and, worse, made the next live
+            // block fail accept_block's parent-hash check after any restart.
+            let loaded = load_persisted_block(&*store, restored_height).or_else(|| {
+                load_tip_header(&*store)
+                    .filter(|h| h.height == restored_height)
+                    .map(|header| FinalizedBlock {
+                        header,
+                        result: BlockResult {
+                            state_root: store.state_root(),
+                            receipts: vec![],
+                            gas_used: 0,
+                        },
+                        attestations: vec![],
+                        operations: vec![],
+                        finalized: false,
+                    })
+            });
+
+            let mut block = match loaded {
+                Some(mut b) => {
+                    let store_root = store.state_root();
+                    if b.header.state_root != store_root {
+                        warn!(
+                            height = restored_height,
+                            header_root = ?&b.header.state_root[..4],
+                            store_root = ?&store_root[..4],
+                            "boot: persisted tip header root disagrees with store root — trusting store, finality unproven"
+                        );
+                        b.result.state_root = store_root;
+                    }
+                    // A persisted `finalized: true` flag is only honored when a
+                    // verifiable 2/3 certificate backs it (or the chain is
+                    // single-validator). This is what stops a restart from
+                    // silently treating a sync-adopted/unproven tip as final.
+                    let proven = validator_set.active_count() <= 1
+                        || finality_certificate_has_quorum(
+                            config.chain_id,
+                            &validator_set,
+                            &b.header,
+                            &b.attestations,
+                        );
+                    if b.finalized && !proven {
+                        warn!(
+                            height = restored_height,
+                            "boot: persisted tip claimed finalized but carries no verifiable 2/3 certificate — refusing to treat it as finalized"
+                        );
+                    }
+                    if proven {
+                        b.finalized = true;
+                    } else {
+                        b.finalized = false;
+                        warn!(
+                            height = restored_height,
+                            "boot: restored tip is not finality-proven (no 2/3 certificate); will require quorum/checkpoint before treating it as final"
+                        );
+                    }
+                    b
+                }
+                None => {
+                    warn!(
+                        height = restored_height,
+                        "boot: no persisted block/header at the restored height — inserting a synthetic placeholder (real tip header unavailable)"
+                    );
+                    FinalizedBlock {
+                        header: BlockHeader {
+                            height: restored_height,
+                            epoch: restored_epoch,
+                            parent_hash: [0u8; 32],
+                            state_root: store.state_root(),
+                            transactions_root: [0u8; 32],
+                            receipts_root: [0u8; 32],
+                            proposer: [0u8; 32],
+                            timestamp_ms: 0,
+                            proposer_signature: vec![],
+                        },
+                        result: BlockResult {
+                            state_root: store.state_root(),
+                            receipts: vec![],
+                            gas_used: 0,
+                        },
+                        attestations: vec![],
+                        operations: vec![],
+                        finalized: false,
+                    }
+                }
             };
-            chain.push(placeholder);
+            // The synthetic/empty-header case can never be finality-proven.
+            if block.header.proposer == [0u8; 32] && block.header.timestamp_ms == 0 {
+                block.finalized = false;
+            }
+            chain.push(block);
+            restored_seed = load_persisted_epoch_seed(&*store).or_else(|| {
+                derive_epoch_seed(&*store, restored_height, config.epoch_randomness_height)
+            });
             info!(
                 height = restored_height,
                 epoch = restored_epoch,
-                "restored chain height from state"
+                seed = ?restored_seed.as_ref().map(|s| &s[..4]),
+                "restored chain height, real tip header, and epoch seed from state"
             );
         }
 
@@ -392,7 +496,7 @@ impl ConsensusEngine {
             pending_blocks: Arc::new(RwLock::new(HashMap::new())),
             pending_reward_receipts: Arc::new(RwLock::new(Vec::new())),
             intent_pool: Arc::new(IntentPool::new(10_000)),
-            epoch_seed: Arc::new(RwLock::new([0u8; 32])), // genesis epoch uses round-robin
+            epoch_seed: Arc::new(RwLock::new(restored_seed.unwrap_or([0u8; 32]))),
             finalized_checkpoints: Arc::new(RwLock::new(
                 crate::checkpoint::FinalizedCheckpointStore::new(),
             )),
@@ -417,6 +521,9 @@ impl ConsensusEngine {
             rollback_journal: Arc::new(RwLock::new(RollbackJournal::new(ROLLBACK_JOURNAL_CAP))),
             v2_blocks: Arc::new(RwLock::new(HashMap::new())),
             v2_votes: Arc::new(RwLock::new(HashMap::new())),
+            v2_vote_sigs: Arc::new(RwLock::new(HashMap::new())),
+            pending_attestation_sigs: Arc::new(RwLock::new(HashMap::new())),
+            v2_fetch_at: Arc::new(RwLock::new(HashMap::new())),
             v2_revotes: Arc::new(std::sync::Mutex::new(Vec::new())),
             v2_invalid: Arc::new(RwLock::new(HashMap::new())),
             event_tx: tokio::sync::broadcast::channel(8192).0,
@@ -720,6 +827,9 @@ impl ConsensusEngine {
         // v2 fork-choice state can't span a snapshot discontinuity.
         self.v2_blocks.write().unwrap().clear();
         self.v2_votes.write().unwrap().clear();
+        self.v2_vote_sigs.write().unwrap().clear();
+        self.pending_attestation_sigs.write().unwrap().clear();
+        self.v2_fetch_at.write().unwrap().clear();
         self.v2_revotes.lock().unwrap().clear();
         self.v2_invalid.write().unwrap().clear();
         self.mempool.clear();
@@ -774,7 +884,18 @@ impl ConsensusEngine {
                 },
                 attestations: vec![],
                 operations: vec![],
+                finalized: false,
             });
+        }
+
+        // Re-derive the proposer seed for the restored height so a snapshot
+        // resync does not silently fall back to zero-seed round-robin.
+        {
+            let restored_seed = {
+                let store = self.store.read().unwrap();
+                derive_epoch_seed(store.as_ref(), height, self.config.epoch_randomness_height)
+            };
+            *self.epoch_seed.write().unwrap() = restored_seed.unwrap_or([0u8; 32]);
         }
 
         // Sync validator set from restored staking state.
@@ -978,6 +1099,34 @@ impl ConsensusEngine {
     pub fn height(&self) -> BlockHeight {
         let chain = self.chain.read().unwrap();
         chain.last().map(|b| b.header.height).unwrap_or(0)
+    }
+
+    /// True iff the local tip carries (or is anchored by) a 2/3 finality proof.
+    /// A sync-adopted or force-finalized block without quorum is `false`, so a
+    /// restarted node can distinguish it from a genuinely finalized tip.
+    pub fn is_tip_finalized(&self) -> bool {
+        self.chain
+            .read()
+            .unwrap()
+            .last()
+            .map(|b| b.finalized)
+            .unwrap_or(false)
+    }
+
+    /// Highest height whose finality is already anchored by a checkpoint:
+    /// either a consensus-finalized checkpoint or a hardcoded trusted one.
+    /// Sync at/below this height needs no per-block certificate.
+    fn sync_finality_floor(&self) -> u64 {
+        let checkpoint = self
+            .finalized_checkpoints
+            .read()
+            .unwrap()
+            .latest
+            .as_ref()
+            .map(|c| c.height)
+            .unwrap_or(0);
+        let trusted = self.trusted_checkpoints.highest().unwrap_or(0);
+        checkpoint.max(trusted)
     }
 
     /// Ensure our store reflects exactly the finalized tip before we produce.
@@ -1389,6 +1538,7 @@ impl ConsensusEngine {
                 validator_id: self.config.validator_id,
                 block_height: height,
                 block_hash: bh,
+                signature: vec![],
             }];
 
             let block = FinalizedBlock {
@@ -1396,6 +1546,7 @@ impl ConsensusEngine {
                 result,
                 attestations,
                 operations: ops.clone(),
+                finalized: true,
             };
 
             self.chain.write().unwrap().push(block.clone());
@@ -1450,6 +1601,16 @@ impl ConsensusEngine {
                         },
                     );
                 self.persist_last_attestation(height, &bh);
+                // Sign our own vote so a persisted certificate includes us.
+                let own_sig = self.sign_attestation(height, &bh);
+                if !own_sig.is_empty() {
+                    self.record_attestation_signature(
+                        self.config.validator_id,
+                        height,
+                        &bh,
+                        own_sig,
+                    );
+                }
                 // Cast our self-vote and ENQUEUE it for the node layer to
                 // broadcast (v2_reevaluate only enqueues on a vote *change*, but
                 // here we're the proposer casting a fresh vote for our own block).
@@ -1493,7 +1654,8 @@ impl ConsensusEngine {
             self.persist_last_attestation(height, &bh);
 
             // Self-attest.
-            self.accept_attestation(self.config.validator_id, height, bh);
+            let own_sig = self.sign_attestation(height, &bh);
+            self.accept_signed_attestation(self.config.validator_id, height, bh, own_sig);
 
             info!(
                 height,
@@ -1906,20 +2068,79 @@ impl ConsensusEngine {
                     .unwrap_or(usize::MAX);
 
                 if new_rank < existing_rank {
-                    // Check if we already executed our own block for this height.
-                    // If so, we can't replace it without corrupting the store — the
-                    // execution already mutated state. Let the timeout/resync handle it.
+                    // A higher-priority proposer's candidate arrived for a height
+                    // where we already EAGERLY executed our own block. The old
+                    // code refused to replace it ("cannot replace already-executed
+                    // block"), which made a duplicate proposal permanent on this
+                    // node. The eager commit's reverse-delta is stashed in
+                    // `PendingBlock.revert`; undo it, drop the stale attestations,
+                    // and fall through to adopt the canonical candidate.
                     if was_already_executed {
-                        warn!(
+                        let removed = self.pending_blocks.write().unwrap().remove(&header.height);
+                        let mut rolled_back = false;
+                        if let Some(pb) = removed {
+                            match pb.revert {
+                                Some(revert) => {
+                                    let mut store = self.store.write().unwrap();
+                                    match store.apply_batch_atomic(&revert, true) {
+                                        Ok(()) => {
+                                            store.commit_root();
+                                            rolled_back = true;
+                                        }
+                                        Err(e) => warn!(
+                                            height = header.height,
+                                            error = %e,
+                                            "failed to apply eager-commit revert — cannot adopt higher-priority block"
+                                        ),
+                                    }
+                                }
+                                // Nothing was executed (or the revert was already
+                                // consumed) — safe to proceed.
+                                None => rolled_back = true,
+                            }
+                        }
+                        if !rolled_back {
+                            return false;
+                        }
+                        // Safety net: the store must now equal the finalized tip.
+                        let tip_root = self
+                            .chain
+                            .read()
+                            .unwrap()
+                            .last()
+                            .map(|b| b.result.state_root);
+                        if let Some(tip_root) = tip_root {
+                            let now = self.store.read().unwrap().state_root();
+                            if now != tip_root {
+                                warn!(
+                                    height = header.height,
+                                    ours = ?&now[..4],
+                                    tip = ?&tip_root[..4],
+                                    "eager-commit rollback did not reach the finalized tip — requesting resync"
+                                );
+                                self.request_resync();
+                                return false;
+                            }
+                        }
+                        self.pending_attestations
+                            .write()
+                            .unwrap()
+                            .remove(&header.height);
+                        self.pending_attestation_sigs
+                            .write()
+                            .unwrap()
+                            .remove(&header.height);
+                        // Applying the revert already deletes this record; clear
+                        // it explicitly too in case the revert was empty/already
+                        // consumed, so it can never be replayed later.
+                        self.clear_eager_revert(header.height);
+                        info!(
                             height = header.height,
                             existing_rank,
                             new_rank,
-                            "cannot replace already-executed block — keeping ours, will resync if needed"
+                            "rolled back already-executed block — adopting higher-priority proposer's candidate"
                         );
-                        return false;
                     }
-
-                    // New block is from a higher-priority proposer — replace.
                     info!(
                         height = header.height,
                         existing_rank,
@@ -1930,6 +2151,10 @@ impl ConsensusEngine {
                     // Remove old pending block and its attestations.
                     self.pending_blocks.write().unwrap().remove(&header.height);
                     self.pending_attestations
+                        .write()
+                        .unwrap()
+                        .remove(&header.height);
+                    self.pending_attestation_sigs
                         .write()
                         .unwrap()
                         .remove(&header.height);
@@ -1988,6 +2213,69 @@ impl ConsensusEngine {
         true
     }
 
+    /// Record a validator's attestation signature for the current vote at a
+    /// height. Signatures are overwritten when the validator changes its vote
+    /// (v2 allows vote-change), so the certificate always matches the latest
+    /// counted hash.
+    fn record_attestation_signature(
+        &self,
+        validator_id: ValidatorId,
+        block_height: u64,
+        block_hash: &Hash,
+        signature: Vec<u8>,
+    ) {
+        if signature.len() != 64 {
+            return;
+        }
+        // Keep the signature only if it actually corresponds to this height/hash;
+        // callers set the vote separately, but a mismatched pair must never be
+        // used to build a certificate.
+        let payload =
+            Self::attestation_signing_payload(self.config.chain_id, block_height, block_hash);
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&signature);
+        if solen_crypto::verify(&validator_id, &payload, &sig).is_err() {
+            return;
+        }
+        self.v2_vote_sigs
+            .write()
+            .unwrap()
+            .entry(block_height)
+            .or_default()
+            .insert(validator_id, signature.clone());
+        self.pending_attestation_sigs
+            .write()
+            .unwrap()
+            .entry(block_height)
+            .or_default()
+            .insert(validator_id, signature);
+    }
+
+    /// Build our own attestation signature for `(height, hash)` if we hold a
+    /// signing key. Empty when not a signing validator.
+    fn sign_attestation(&self, height: u64, hash: &Hash) -> Vec<u8> {
+        match self.signing_keypair {
+            Some(ref kp) => {
+                let payload = Self::attestation_signing_payload(self.config.chain_id, height, hash);
+                kp.sign(&payload).to_vec()
+            }
+            None => vec![],
+        }
+    }
+
+    /// Accept an attestation already verified by the caller, retaining its
+    /// signature so it can be included in a persisted finality certificate.
+    pub fn accept_signed_attestation(
+        &self,
+        validator_id: ValidatorId,
+        block_height: u64,
+        attested_hash: Hash,
+        signature: Vec<u8>,
+    ) -> bool {
+        self.record_attestation_signature(validator_id, block_height, &attested_hash, signature);
+        self.accept_attestation(validator_id, block_height, attested_hash)
+    }
+
     /// Accept an attestation with signature verification.
     /// This is the preferred entry point — enforces cryptographic authentication
     /// at the consensus boundary, not just the P2P layer.
@@ -2008,6 +2296,12 @@ impl ConsensusEngine {
             );
             return false;
         }
+        self.record_attestation_signature(
+            validator_id,
+            block_height,
+            &attested_hash,
+            signature.to_vec(),
+        );
         self.accept_attestation(validator_id, block_height, attested_hash)
     }
 
@@ -2071,6 +2365,39 @@ impl ConsensusEngine {
         {
             let mut votes = self.v2_votes.write().unwrap();
             votes.entry(height).or_default().insert(validator_id, hash);
+        }
+        // If the vote names a candidate we do not hold, we can never elect it
+        // (v2_leader only considers held blocks). Signal the node layer to fetch
+        // it — without this a node that missed the leader's block cannot
+        // converge. `dropped_block_height` already drives a targeted SyncRequest
+        // in the main loop, so reuse it rather than adding a second channel.
+        let held = self
+            .v2_blocks
+            .read()
+            .unwrap()
+            .get(&height)
+            .map(|m| m.contains_key(&hash))
+            .unwrap_or(false);
+        if !held && height == self.height().saturating_add(1) {
+            // Throttle per height: a validator can sign unlimited votes for
+            // unknown hashes, but we must not turn that into a SyncRequest
+            // storm. One targeted request every 2s per height is enough.
+            let should_request = {
+                let mut last = self.v2_fetch_at.write().unwrap();
+                match last.get(&height) {
+                    Some(t) if t.elapsed() < std::time::Duration::from_secs(2) => false,
+                    _ => {
+                        last.insert(height, std::time::Instant::now());
+                        true
+                    }
+                }
+            };
+            if should_request {
+                let mut dropped = self.dropped_block_height.write().unwrap();
+                if dropped.is_none() {
+                    *dropped = Some(height);
+                }
+            }
         }
         self.v2_reevaluate(height);
     }
@@ -2204,6 +2531,10 @@ impl ConsensusEngine {
             .and_then(|m| m.get(&our_id))
             .copied();
         if our_vote != Some(leader) {
+            let own_sig = self.sign_attestation(height, &leader);
+            if !own_sig.is_empty() {
+                self.record_attestation_signature(our_id, height, &leader, own_sig);
+            }
             self.v2_votes
                 .write()
                 .unwrap()
@@ -2236,12 +2567,16 @@ impl ConsensusEngine {
             .unwrap()
             .get(&height)
             .map(|m| {
+                let sigs = self.v2_vote_sigs.read().unwrap();
+                let empty = HashMap::new();
+                let at_height = sigs.get(&height).unwrap_or(&empty);
                 m.iter()
                     .filter(|(_, h)| **h == hash)
                     .map(|(vid, _)| Attestation {
                         validator_id: *vid,
                         block_height: height,
                         block_hash: hash,
+                        signature: at_height.get(vid).cloned().unwrap_or_default(),
                     })
                     .collect()
             })
@@ -2255,6 +2590,11 @@ impl ConsensusEngine {
         // Drop v2 bookkeeping at/below the finalized height.
         self.v2_blocks.write().unwrap().retain(|h, _| *h > height);
         self.v2_votes.write().unwrap().retain(|h, _| *h > height);
+        self.v2_vote_sigs
+            .write()
+            .unwrap()
+            .retain(|h, _| *h > height);
+        self.v2_fetch_at.write().unwrap().retain(|h, _| *h > height);
     }
 
     /// Accept an attestation (already verified by caller).
@@ -2358,6 +2698,14 @@ impl ConsensusEngine {
                 validator_id,
                 block_height,
                 block_hash: attested_hash,
+                signature: self
+                    .pending_attestation_sigs
+                    .read()
+                    .unwrap()
+                    .get(&block_height)
+                    .and_then(|m| m.get(&validator_id))
+                    .cloned()
+                    .unwrap_or_default(),
             });
         }
 
@@ -2393,7 +2741,16 @@ impl ConsensusEngine {
             .unwrap()
             .remove(&height)
             .unwrap_or_default();
+        self.pending_attestation_sigs
+            .write()
+            .unwrap()
+            .remove(&height);
         let had_quorum_attestations = !attestations.is_empty();
+        let finalized = {
+            let vs = self.validator_set.read().unwrap();
+            let ids: Vec<ValidatorId> = attestations.iter().map(|a| a.validator_id).collect();
+            vs.active_count() <= 1 || vs.has_quorum(&ids)
+        };
 
         let Some(pb) = pending_block else { return };
 
@@ -2492,6 +2849,7 @@ impl ConsensusEngine {
             result,
             attestations,
             operations: pb.operations,
+            finalized,
         };
 
         self.chain.write().unwrap().push(block.clone());
@@ -2775,6 +3133,7 @@ impl ConsensusEngine {
                 return;
             }
             save_chain_meta(store.as_mut(), block.header.height, block.header.epoch);
+            save_tip_header(store.as_mut(), &block.header);
         }
 
         // Prune old blocks beyond retention window.
@@ -2869,11 +3228,32 @@ impl ConsensusEngine {
     /// they are used for indexing instead of the re-execution receipts.
     /// This preserves transaction history during sync.
     /// Replay a synced block. Returns `true` if applied, `false` if skipped (gap or duplicate).
+    ///
+    /// This compatibility wrapper carries no finality proof and is therefore
+    /// only able to advance through blocks at or below the latest finalized
+    /// checkpoint. Live-tip sync must use [`replay_synced_block_with_proof`].
     pub fn replay_synced_block(
         &self,
         header: &BlockHeader,
         operations: &[UserOperation],
         synced_receipts: Vec<solen_execution::receipt::ExecutionReceipt>,
+    ) -> bool {
+        self.replay_synced_block_with_proof(header, operations, synced_receipts, &[])
+    }
+
+    /// Replay a synced block together with a portable finality proof.
+    ///
+    /// Above the latest finalized checkpoint a block is only applied if it
+    /// carries a valid proposer signature and a 2/3 attestation certificate.
+    /// This closes the quorum-free sync path that let a single peer push an
+    /// unquorumed, state-equivalent block into `chain` and permanentize the
+    /// 1,822,782 split.
+    pub fn replay_synced_block_with_proof(
+        &self,
+        header: &BlockHeader,
+        operations: &[UserOperation],
+        synced_receipts: Vec<solen_execution::receipt::ExecutionReceipt>,
+        finality_proof: &[Attestation],
     ) -> bool {
         let height = header.height;
 
@@ -2892,12 +3272,22 @@ impl ConsensusEngine {
                     );
                     return false; // Gap — can't apply.
                 }
-                // Note: we intentionally do NOT check parent_hash during sync.
-                // Synced blocks are authoritative from peers. A wiped node may
-                // have produced its own divergent blocks during startup, so the
-                // parent hashes won't match. The gap check above ensures blocks
-                // are applied sequentially, and state root verification on the
-                // next live block confirms correctness.
+                // Enforce parent linkage once the local tip is a real,
+                // finality-proven header. Synthetic snapshot markers cannot
+                // satisfy this (their header is a local placeholder), so they
+                // are exempt until a proven block is finalized.
+                if self.is_tip_finalized() {
+                    let expected_parent = block_hash(&last.header);
+                    if header.parent_hash != expected_parent {
+                        warn!(
+                            height,
+                            parent = ?&header.parent_hash[..4],
+                            expected = ?&expected_parent[..4],
+                            "synced block does not chain to our finalized tip — rejecting"
+                        );
+                        return false;
+                    }
+                }
             }
         }
 
@@ -2913,25 +3303,35 @@ impl ConsensusEngine {
             return false;
         }
 
-        // C-02: authenticate the synced block before applying it. The sync path
-        // is otherwise unauthenticated — the only integrity gate is the state-root
-        // match below, which an attacker trivially satisfies by computing the root
-        // of their OWN forged operations. Combined with unsolicited SyncBlocks
-        // broadcasts, that lets a peer inject an attacker-crafted, fully-finalized
-        // fake chain (eclipse / forgery). Requiring the header to be signed by an
-        // active validator (proposer in the set + valid proposer signature over
-        // the block hash) means a forger needs a validator's private key. Honest
-        // sync is unaffected — real blocks carry valid proposer signatures, which
-        // travel in the serialized header. Gated by config so it can be activated
-        // fleet-wide deliberately. (Sync deliberately skips the parent-hash and
-        // quorum checks that accept_block does; proposer-signature authentication
-        // is the forgery defense available without a directed-sync/attestation
-        // protocol — see the remediation notes.)
-        if self.config.authenticate_sync_blocks && !self.header_is_validator_signed(header) {
+        // Quorum-gate everything above the latest finalized checkpoint. Below
+        // it the checkpoint itself is the finality proof; above it we require a
+        // cryptographically valid 2/3 certificate and a real proposer signature.
+        let checkpoint_floor = self.sync_finality_floor();
+
+        // C-02 / SOL-17: above the checkpoint a synced block must be signed by
+        // an active validator. (At/below the checkpoint the anchor is enough;
+        // historical proposers may since have been jailed/exited.) Defaults ON.
+        if (self.config.authenticate_sync_blocks || height > checkpoint_floor)
+            && !self.header_is_validator_signed(header)
+        {
             warn!(
                 height,
                 proposer = ?&header.proposer[..4],
                 "unauthenticated synced block (bad/absent proposer signature or non-validator) — rejecting"
+            );
+            return false;
+        }
+
+        let proven_final = height <= checkpoint_floor || {
+            let vs = self.validator_set.read().unwrap();
+            finality_certificate_has_quorum(self.config.chain_id, &vs, header, finality_proof)
+        };
+        if height > checkpoint_floor && !proven_final {
+            warn!(
+                height,
+                checkpoint_floor,
+                attestations = finality_proof.len(),
+                "synced block above the finalized checkpoint has no valid 2/3 certificate — rejecting"
             );
             return false;
         }
@@ -3010,8 +3410,9 @@ impl ConsensusEngine {
         let block = FinalizedBlock {
             header: header.clone(),
             result,
-            attestations: vec![],
+            attestations: finality_proof.to_vec(),
             operations: operations.to_vec(),
+            finalized: proven_final,
         };
 
         self.chain.write().unwrap().push(block.clone());
@@ -3207,6 +3608,10 @@ impl ConsensusEngine {
                     solen_crypto::blake3_hash(&last_block.header.state_root)
                 };
                 *self.epoch_seed.write().unwrap() = new_seed;
+                {
+                    let mut store = self.store.write().unwrap();
+                    save_epoch_seed(store.as_mut(), &new_seed);
+                }
                 tracing::info!(
                     epoch = em.current_epoch,
                     seed = ?&new_seed[..4],
@@ -3234,6 +3639,18 @@ impl ConsensusEngine {
             .write()
             .unwrap()
             .retain(|h, _| *h > current_height);
+        self.v2_vote_sigs
+            .write()
+            .unwrap()
+            .retain(|h, _| *h > current_height);
+        self.pending_attestation_sigs
+            .write()
+            .unwrap()
+            .retain(|h, _| *h > current_height);
+        self.v2_fetch_at
+            .write()
+            .unwrap()
+            .retain(|h, _| *h > current_height);
         self.v2_invalid
             .write()
             .unwrap()
@@ -3248,7 +3665,23 @@ impl ConsensusEngine {
     }
 
     pub fn has_pending_block(&self, height: u64) -> bool {
-        self.pending_blocks.read().unwrap().contains_key(&height)
+        if self.pending_blocks.read().unwrap().contains_key(&height) {
+            return true;
+        }
+        // v2 candidates live in `v2_blocks`, not `pending_blocks`. The main
+        // loop's `already_pending` guard must see them too; otherwise a rotating
+        // backup proposer produces a second, state-equivalent block at a height
+        // that already has a candidate — the trigger for the 1,822,782 split.
+        if self.fc_v2_active(height) {
+            return self
+                .v2_blocks
+                .read()
+                .unwrap()
+                .get(&height)
+                .map(|m| !m.is_empty())
+                .unwrap_or(false);
+        }
+        false
     }
 
     /// Force-finalize any pending blocks that have been waiting longer than
@@ -3552,6 +3985,14 @@ fn apply_durable_reverts_above(store: &mut dyn StateStore, tip_height: u64) -> b
 
 /// Key for persisted chain metadata.
 const CHAIN_META_KEY: &[u8] = b"__chain_meta__";
+/// Key for the persisted real tip header (JSON `BlockHeader`). Lets a
+/// non-boundary restart reconstruct the true `chain.last()` instead of a
+/// zeroed placeholder, preserving parent-hash linkage and `getBlock(tip)`.
+const CHAIN_TIP_KEY: &[u8] = b"__chain_tip__";
+/// Key for the persisted current epoch seed. Without this a restart silently
+/// falls back to zero-seed round-robin and disagrees with the fleet's proposer
+/// schedule until the next epoch boundary.
+const EPOCH_SEED_KEY: &[u8] = b"__epoch_seed__";
 
 /// Persist chain height and epoch to the state store.
 fn save_chain_meta(store: &mut dyn StateStore, height: u64, epoch: u64) {
@@ -3559,6 +4000,105 @@ fn save_chain_meta(store: &mut dyn StateStore, height: u64, epoch: u64) {
     data.extend_from_slice(&height.to_le_bytes());
     data.extend_from_slice(&epoch.to_le_bytes());
     let _ = store.put(CHAIN_META_KEY, &data);
+}
+
+/// Persist the real tip header (additive, excluded from the state root).
+fn save_tip_header(store: &mut dyn StateStore, header: &BlockHeader) {
+    if let Ok(data) = serde_json::to_vec(header) {
+        let _ = store.put(CHAIN_TIP_KEY, &data);
+    }
+}
+
+/// Load the persisted tip header, if any.
+fn load_tip_header(store: &dyn StateStore) -> Option<BlockHeader> {
+    let data = store.get(CHAIN_TIP_KEY).ok().flatten()?;
+    serde_json::from_slice(&data).ok()
+}
+
+/// Load a persisted finalized block at exactly `height`.
+fn load_persisted_block(store: &dyn StateStore, height: u64) -> Option<FinalizedBlock> {
+    let key = format!("block/{}", height);
+    let data = store.get(key.as_bytes()).ok().flatten()?;
+    let sb: SerializableBlock = serde_json::from_slice(&data).ok()?;
+    if sb.header.height != height {
+        return None;
+    }
+    Some(sb.into())
+}
+
+/// Persist the current epoch seed (additive, excluded from the state root).
+fn save_epoch_seed(store: &mut dyn StateStore, seed: &[u8; 32]) {
+    let _ = store.put(EPOCH_SEED_KEY, seed);
+}
+
+/// Load the persisted epoch seed, if any.
+fn load_persisted_epoch_seed(store: &dyn StateStore) -> Option<[u8; 32]> {
+    let data = store.get(EPOCH_SEED_KEY).ok().flatten()?;
+    if data.len() != 32 {
+        return None;
+    }
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&data);
+    Some(seed)
+}
+
+/// Re-derive the epoch seed for the epoch containing `height` from agreed,
+/// on-chain data: the state root of the last block of the previous epoch (or
+/// the epoch-randomness accumulator when that gate is active). This is the
+/// same derivation `try_epoch_transition` performs, so a non-boundary restart
+/// keeps the pre-restart proposer schedule even if the explicit seed key is
+/// missing (e.g. data written by an older binary).
+fn derive_epoch_seed(
+    store: &dyn StateStore,
+    height: u64,
+    epoch_randomness_height: u64,
+) -> Option<[u8; 32]> {
+    if height == 0 {
+        return None;
+    }
+    let boundary = (height / crate::epoch::EPOCH_LENGTH) * crate::epoch::EPOCH_LENGTH;
+    if boundary == 0 {
+        return None;
+    }
+    if boundary >= epoch_randomness_height {
+        let randomness = solen_system_contracts::epoch_randomness::EpochRandomness::load(store);
+        return Some(randomness.seed);
+    }
+    let boundary_block = load_persisted_block(store, boundary)?;
+    Some(solen_crypto::blake3_hash(&boundary_block.header.state_root))
+}
+
+/// Verify that a persisted/synced attestation list is a valid 2/3 finality
+/// certificate for `header`: every counted attestation must be signed by a
+/// committed validator over the domain-separated `(chain_id, height, hash)`
+/// payload, and the distinct signers must hold >2/3 of committed stake.
+fn finality_certificate_has_quorum(
+    chain_id: u64,
+    validator_set: &ValidatorSet,
+    header: &BlockHeader,
+    attestations: &[Attestation],
+) -> bool {
+    if attestations.is_empty() {
+        return false;
+    }
+    let bh = block_hash(header);
+    let payload = ConsensusEngine::attestation_signing_payload(chain_id, header.height, &bh);
+    let mut signers: std::collections::HashSet<ValidatorId> = std::collections::HashSet::new();
+    for a in attestations {
+        if a.block_height != header.height || a.block_hash != bh || a.signature.len() != 64 {
+            continue;
+        }
+        if !validator_set.all().iter().any(|v| v.id == a.validator_id) {
+            continue;
+        }
+        let mut sig = [0u8; 64];
+        sig.copy_from_slice(&a.signature);
+        if solen_crypto::verify(&a.validator_id, &payload, &sig).is_ok() {
+            signers.insert(a.validator_id);
+        }
+    }
+    let ids: Vec<ValidatorId> = signers.into_iter().collect();
+    validator_set.has_quorum(&ids)
 }
 
 /// Load chain height and epoch from the state store.
@@ -3584,6 +4124,14 @@ struct SerializableBlock {
     gas_used: u64,
     #[serde(default)]
     operations: Vec<UserOperation>,
+    /// Persisted finality certificate (attestations with signatures where
+    /// available). Additive: older records decode with an empty list.
+    #[serde(default)]
+    attestations: Vec<Attestation>,
+    /// Whether this block was proven final at persistence time. Additive:
+    /// older records decode as `false` (unproven).
+    #[serde(default)]
+    finalized: bool,
 }
 
 impl From<&FinalizedBlock> for SerializableBlock {
@@ -3594,6 +4142,8 @@ impl From<&FinalizedBlock> for SerializableBlock {
             receipts: b.result.receipts.clone(),
             gas_used: b.result.gas_used,
             operations: b.operations.clone(),
+            attestations: b.attestations.clone(),
+            finalized: b.finalized,
         }
     }
 }
@@ -3607,8 +4157,9 @@ impl From<SerializableBlock> for FinalizedBlock {
                 receipts: sb.receipts,
                 gas_used: sb.gas_used,
             },
-            attestations: vec![],
+            attestations: sb.attestations,
             operations: sb.operations,
+            finalized: sb.finalized,
         }
     }
 }
@@ -4608,6 +5159,62 @@ mod tests {
         assert!(!engine.header_is_validator_signed(&wrong));
     }
 
+    /// Boot must not trust a persisted `finalized: true` flag by itself. A
+    /// record with no verifiable 2/3 certificate is downgraded to unproven, so
+    /// a restarted node cannot silently treat a sync-adopted tip as final.
+    #[test]
+    fn boot_refuses_unproven_tip_as_finalized() {
+        let kps: Vec<Keypair> = (0..3).map(|_| Keypair::generate()).collect();
+        let ids: Vec<[u8; 32]> = kps.iter().map(|k| k.public_key()).collect();
+        let vs = ValidatorSet::new(ids.iter().map(|id| ValidatorInfo::new(*id, 100)).collect());
+
+        let mut store = MemoryStore::new();
+        let header = BlockHeader {
+            height: 1,
+            epoch: 0,
+            parent_hash: [0u8; 32],
+            state_root: [0u8; 32],
+            transactions_root: [0u8; 32],
+            receipts_root: [0u8; 32],
+            proposer: ids[1],
+            timestamp_ms: 6000,
+            proposer_signature: vec![],
+        };
+        let record = SerializableBlock {
+            header: header.clone(),
+            state_root: [0u8; 32],
+            receipts: vec![],
+            gas_used: 0,
+            operations: vec![],
+            // Claim final without a certificate — boot must reject the claim.
+            attestations: vec![],
+            finalized: true,
+        };
+        store
+            .put(b"block/1", &serde_json::to_vec(&record).unwrap())
+            .unwrap();
+        let mut meta = Vec::new();
+        meta.extend_from_slice(&1u64.to_le_bytes());
+        meta.extend_from_slice(&0u64.to_le_bytes());
+        store.put(CHAIN_META_KEY, &meta).unwrap();
+
+        let config = EngineConfig {
+            validator_id: ids[0],
+            ..Default::default()
+        };
+        let engine =
+            ConsensusEngine::with_validators(config, Box::new(store), Mempool::new(1000), vs);
+
+        assert_eq!(
+            block_hash(&engine.get_block(1).unwrap().header),
+            block_hash(&header)
+        );
+        assert!(
+            !engine.is_tip_finalized(),
+            "an unproven tip must not be treated as finalized after restart"
+        );
+    }
+
     /// Security (C-02): with authenticate_sync_blocks on, replay_synced_block
     /// rejects a synced block not signed by an active validator (forgery /
     /// fake-chain injection) while still applying a legitimately validator-signed
@@ -4653,8 +5260,7 @@ mod tests {
             h
         };
 
-        // Flag ON: unsigned forgery rejected (chain does not advance); a
-        // validator-signed block applies.
+        // Flag ON: unsigned forgery rejected (chain does not advance).
         let eng = make_engine(true);
         let forged = build(&eng, None, ids[1]); // valid proposer id, NO signature
         assert!(
@@ -4666,12 +5272,35 @@ mod tests {
             0,
             "rejected forgery must not advance the chain"
         );
+
+        // Flag ON: a validly-signed block WITHOUT a 2/3 certificate is still
+        // rejected above the checkpoint. This is the quorum-free sync hole.
         let signed = build(&eng, Some(&kps[1]), ids[1]);
         assert!(
-            eng.replay_synced_block(&signed, &[], vec![]),
-            "validator-signed synced block must apply"
+            !eng.replay_synced_block(&signed, &[], vec![]),
+            "signed but unquorumed synced block must be rejected above the checkpoint"
+        );
+        assert_eq!(eng.height(), 0);
+
+        // The same block applies when accompanied by a valid 2/3 certificate.
+        let bh = block_hash(&signed);
+        let proof: Vec<Attestation> = (0..3)
+            .map(|i| {
+                let payload = ConsensusEngine::attestation_signing_payload(0, 1, &bh);
+                Attestation {
+                    validator_id: ids[i],
+                    block_height: 1,
+                    block_hash: bh,
+                    signature: kps[i].sign(&payload).to_vec(),
+                }
+            })
+            .collect();
+        assert!(
+            eng.replay_synced_block_with_proof(&signed, &[], vec![], &proof),
+            "signed synced block with a valid 2/3 certificate must apply"
         );
         assert_eq!(eng.height(), 1);
+        assert!(eng.is_tip_finalized());
 
         // Flag ON: a block signed by a NON-validator key is rejected.
         let eng2 = make_engine(true);
@@ -4683,14 +5312,15 @@ mod tests {
         );
         assert_eq!(eng2.height(), 0);
 
-        // Flag OFF: legacy behavior — the unsigned block is accepted (the bug).
+        // Flag OFF: proposer authentication is bypassed for forensic tooling,
+        // but the independent 2/3 quorum gate still rejects an unproven block.
         let eng3 = make_engine(false);
         let forged3 = build(&eng3, None, ids[1]);
         assert!(
-            eng3.replay_synced_block(&forged3, &[], vec![]),
-            "with flag off, legacy path accepts unauthenticated block"
+            !eng3.replay_synced_block(&forged3, &[], vec![]),
+            "unquorumed block must be rejected even with proposer auth disabled"
         );
-        assert_eq!(eng3.height(), 1);
+        assert_eq!(eng3.height(), 0);
     }
 
     #[test]

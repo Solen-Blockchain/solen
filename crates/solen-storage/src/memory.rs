@@ -192,6 +192,8 @@ fn is_non_state_key(key: &[u8]) -> bool {
     key.starts_with(b"block/")
         || key.starts_with(b"__chain_meta__")
         || key.starts_with(b"__chain_id__")
+        || key.starts_with(b"__chain_tip__")
+        || key.starts_with(b"__epoch_seed__")
         || key.starts_with(b"slash/")
         || key.starts_with(b"source/")
         || key.starts_with(b"__finalized_checkpoint__")
@@ -329,5 +331,21 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(store2.state_root(), root);
+    }
+}
+
+#[cfg(test)]
+mod sol17_meta_keys {
+    use super::*;
+    #[test]
+    fn tip_and_seed_keys_do_not_change_state_root() {
+        let mut s = MemoryStore::new();
+        s.put(b"acc/x", b"v").unwrap();
+        s.commit_root();
+        let r1 = s.state_root();
+        s.put(b"__chain_tip__", b"header").unwrap();
+        s.put(b"__epoch_seed__", &[7u8; 32]).unwrap();
+        s.commit_root();
+        assert_eq!(r1, s.state_root());
     }
 }

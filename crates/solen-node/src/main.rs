@@ -188,10 +188,10 @@ struct Cli {
 
     /// Authenticate blocks received over the sync path (C-02): reject any synced
     /// block not signed by an active validator, closing the block-forgery /
-    /// fake-chain-injection / eclipse vector. Honest sync is unaffected. Default
-    /// off (deploy dormant); activate fleet-wide deliberately. Instantly
-    /// reversible by restarting without the flag.
-    #[arg(long, default_value_t = false)]
+    /// fake-chain-injection / eclipse vector. Default ON — do not disable on a
+    /// live network. Independently of this flag, sync above the latest finalized
+    /// checkpoint also requires a valid 2/3 attestation certificate.
+    #[arg(long, default_value_t = true)]
     authenticate_sync_blocks: bool,
 
     /// Activation height for the WASM determinism hardening (C-04 bounded linear
@@ -1162,11 +1162,13 @@ async fn main() -> anyhow::Result<()> {
                                 };
                                 net_for_attest.broadcast(att_msg);
 
-                                // Also self-attest locally.
-                                engine_for_p2p.accept_attestation(
+                                // Also self-attest locally with the same signed
+                                // payload, so the vote can enter a certificate.
+                                engine_for_p2p.accept_signed_attestation(
                                     engine_for_p2p.validator_id(),
                                     header.height,
                                     bh,
+                                    att_sig.to_vec(),
                                 );
                             }
                         } else {
@@ -1222,10 +1224,11 @@ async fn main() -> anyhow::Result<()> {
                             let mut sig = [0u8; 64];
                             sig.copy_from_slice(&signature);
                             if solen_crypto::verify(&validator_id, &payload, &sig).is_ok() {
-                                engine_for_p2p.accept_attestation(
+                                engine_for_p2p.accept_verified_attestation(
                                     validator_id,
                                     block_height,
                                     block_hash,
+                                    &sig,
                                 );
                                 // v2: a peer's vote may have moved our leader —
                                 // broadcast our (possibly changed) vote so the fleet
@@ -1408,6 +1411,16 @@ async fn main() -> anyhow::Result<()> {
                                         header: b.header.clone(),
                                         operations: b.operations.clone(),
                                         receipts: b.result.receipts.clone(),
+                                        attestations: b
+                                            .attestations
+                                            .iter()
+                                            .map(|a| solen_p2p::messages::SyncAttestation {
+                                                validator_id: a.validator_id,
+                                                block_height: a.block_height,
+                                                block_hash: a.block_hash,
+                                                signature: a.signature.clone(),
+                                            })
+                                            .collect(),
                                     })
                                     .collect();
 
@@ -1459,10 +1472,20 @@ async fn main() -> anyhow::Result<()> {
                             if bad_state_roots.contains(&sync_block.header.state_root) {
                                 continue;
                             }
-                            let applied = engine_for_p2p.replay_synced_block(
+                            let applied = engine_for_p2p.replay_synced_block_with_proof(
                                 &sync_block.header,
                                 &sync_block.operations,
                                 sync_block.receipts.clone(),
+                                &sync_block
+                                    .attestations
+                                    .iter()
+                                    .map(|a| solen_consensus::engine::Attestation {
+                                        validator_id: a.validator_id,
+                                        block_height: a.block_height,
+                                        block_hash: a.block_hash,
+                                        signature: a.signature.clone(),
+                                    })
+                                    .collect::<Vec<_>>(),
                             );
                             if applied {
                                 synced += 1;

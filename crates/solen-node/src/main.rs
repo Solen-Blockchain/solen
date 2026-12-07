@@ -124,8 +124,15 @@ struct Cli {
     bootstrap: Vec<String>,
 
     /// Validator seed (32 hex bytes). If not set, uses a default devnet key.
+    /// Prefer --validator-seed-file: this value is visible in process arguments.
     #[arg(long)]
     validator_seed: Option<String>,
+
+    /// Path to a file containing the validator seed (64 hex characters).
+    /// Mutually exclusive with --validator-seed. Prefer this form so the seed
+    /// never appears in process arguments (/proc/<pid>/cmdline, ps, docker inspect).
+    #[arg(long, conflicts_with = "validator_seed")]
+    validator_seed_file: Option<PathBuf>,
 
     /// Disable P2P networking (single-node mode).
     #[arg(long)]
@@ -297,10 +304,18 @@ async fn main() -> anyhow::Result<()> {
     };
 
     // --- Node identity ---
-    // If --validator-seed is provided, use it (validator node).
+    // If --validator-seed-file or --validator-seed is provided, use it (validator node).
     // Otherwise, generate a random identity (non-validator / RPC node).
     // For devnet with a single validator, fall back to the genesis validator key.
-    let (validator_kp, validator_seed) = if let Some(hex) = &cli.validator_seed {
+    // The file form keeps the seed out of process arguments.
+    let file_seed = match (&cli.validator_seed, &cli.validator_seed_file) {
+        (Some(_), Some(_)) => unreachable!("clap conflicts_with enforces mutual exclusion"),
+        (None, Some(path)) => Some(load_validator_seed_file(path)?),
+        _ => None,
+    };
+    let (validator_kp, validator_seed) = if let Some(seed) = file_seed {
+        (Keypair::from_seed(&seed), seed)
+    } else if let Some(hex) = &cli.validator_seed {
         let bytes = hex_decode(hex)?;
         let mut seed = [0u8; 32];
         seed.copy_from_slice(&bytes);
@@ -2731,6 +2746,47 @@ fn hex_decode(s: &str) -> anyhow::Result<Vec<u8>> {
     solen_types::encoding::hex_decode(s).map_err(|e| anyhow::anyhow!("{}", e))
 }
 
+/// Load a validator seed from a file instead of process arguments.
+///
+/// The file must contain exactly 64 ASCII hex characters, optionally surrounded
+/// by whitespace (so a trailing newline is fine). Prefer this over
+/// `--validator-seed` so the seed never appears in argv, `ps`, `/proc/<pid>/cmdline`,
+/// or container inspection output. Only the path is ever logged.
+fn load_validator_seed_file(path: &std::path::Path) -> anyhow::Result<[u8; 32]> {
+    let contents = std::fs::read_to_string(path).map_err(|e| {
+        anyhow::anyhow!("cannot read validator seed file {}: {}", path.display(), e)
+    })?;
+    let trimmed = contents.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        anyhow::bail!(
+            "validator seed file {} must contain exactly 64 hex characters",
+            path.display()
+        );
+    }
+
+    // A validator seed should be 0400/0600. Warn rather than fail so an existing
+    // deployment can still start, but make the overly broad mode visible.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                warn!(
+                    path = %path.display(),
+                    mode_octal = %format!("{:03o}", mode),
+                    "validator seed file is accessible by group/other; expected 0400 or 0600"
+                );
+            }
+        }
+    }
+
+    let bytes = hex_decode(trimmed)?;
+    let mut seed = [0u8; 32];
+    seed.copy_from_slice(&bytes);
+    Ok(seed)
+}
+
 fn base64_decode(input: &str) -> anyhow::Result<Vec<u8>> {
     const TABLE: [u8; 128] = {
         let mut t = [0xFF; 128];
@@ -2773,6 +2829,60 @@ fn base64_decode(input: &str) -> anyhow::Result<Vec<u8>> {
     }
 
     Ok(output)
+}
+
+#[cfg(test)]
+mod validator_seed_file_tests {
+    use super::load_validator_seed_file;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const SYNTHETIC_SEED: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_seed_file(body: &str) -> std::path::PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut path = std::env::temp_dir();
+        path.push(format!("solen-seed-file-test-{}-{}", std::process::id(), n));
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    #[test]
+    fn accepts_64_hex_with_trailing_newline() {
+        let path = temp_seed_file(&format!("{}\n", SYNTHETIC_SEED));
+        let seed = load_validator_seed_file(&path).expect("valid seed file");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(solen_types::encoding::hex_encode(&seed), SYNTHETIC_SEED);
+    }
+
+    #[test]
+    fn rejects_short_seed() {
+        let path = temp_seed_file(&SYNTHETIC_SEED[..62]);
+        let result = load_validator_seed_file(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            result.is_err(),
+            "a seed shorter than 64 hex chars must be rejected"
+        );
+    }
+
+    #[test]
+    fn rejects_non_hex_seed() {
+        let mut body = SYNTHETIC_SEED.to_string();
+        body.replace_range(0..1, "z");
+        let path = temp_seed_file(&body);
+        let result = load_validator_seed_file(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(result.is_err(), "a non-hex seed must be rejected");
+    }
+
+    #[test]
+    fn rejects_missing_file() {
+        let mut path = std::env::temp_dir();
+        path.push("solen-seed-file-test-does-not-exist");
+        assert!(load_validator_seed_file(&path).is_err());
+    }
 }
 
 #[cfg(test)]
